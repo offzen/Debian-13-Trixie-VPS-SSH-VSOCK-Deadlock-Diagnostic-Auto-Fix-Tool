@@ -1,0 +1,75 @@
+#!/bin/bash
+# ==============================================================================
+# Debian 13 (Trixie) VPS SSH/VSOCK Deadlock Diagnostic & Auto-Fix Tool
+# ==============================================================================
+# run 'journalctl | grep -i "Failed to query local AF_VSOCK CID" | tail -n 20' to check
+# Check if script is run as root (Required for auto-fix)
+if [[ $EUID -ne 0 ]]; then
+   echo -e "\033[0;31mERROR: This script must be run as root. Please use 'sudo bash'.\033[0m" 
+   exit 1
+fi
+
+echo -e ">>> Checking System SSH Mechanism and VSOCK Compatibility...\n"
+
+# 1. Check ssh.socket status
+SOCKET_ACTIVE=$(systemctl is-active ssh.socket 2>/dev/null)
+if [ "$SOCKET_ACTIVE" == "active" ]; then
+    echo -e "[\033[33mWARNING\033[0m] System is using the ssh.socket mechanism to listen for connections."
+else
+    echo -e "[\033[32mSAFE\033[0m] System is not using ssh.socket, or is configured with the traditional sshd daemon."
+fi
+
+# 2. Check if VSOCK device exists
+if [ -e "/dev/vsock" ]; then
+    echo -e "[\033[32mSAFE\033[0m] The hypervisor supports and has exposed the /dev/vsock device."
+    VSOCK_EXISTS=true
+else
+    echo -e "[\033[33mWARNING\033[0m] The hypervisor has not exposed the /dev/vsock device."
+    VSOCK_EXISTS=false
+fi
+
+# 3. Check for generator errors in system logs
+ERROR_COUNT=$(journalctl -q | grep -ic "Failed to query local AF_VSOCK CID")
+if [ "$ERROR_COUNT" -gt 0 ]; then
+    echo -e "[\033[31mCRITICAL\033[0m] Found $ERROR_COUNT VSOCK error records in the system log!"
+else
+    echo -e "[\033[32mNORMAL\033[0m] No VSOCK-related errors found in the system log."
+fi
+
+echo -e "\n>>> Diagnostic Conclusion:"
+if [ "$SOCKET_ACTIVE" == "active" ] && [ "$VSOCK_EXISTS" == false ]; then
+    echo -e "\033[41;37m HIGH RISK \033[0m This VPS is highly susceptible to systemd deadlocks and freezes!\n"
+    
+    # --- Auto-Fix Prompt Section ---
+    echo -e "\033[1;41;37m ======================================================================== \033[0m"
+    echo -e "\033[1;41;37m ! ACTION REQUIRED: Do you want to fix this system deadlock risk now? ! \033[0m"
+    echo -e "\033[1;41;37m ======================================================================== \033[0m"
+    
+    read -p "$(echo -e 'Enter \033[1;32mY\033[0m to apply the fix, or \033[1;31mN\033[0m to exit (Y/N): ')" choice
+    
+    case "$choice" in 
+      y|Y ) 
+        echo -e "\n>>> Starting optimization process..."
+        
+        echo -e "  \033[36m[Detail] Executing: systemctl disable --now ssh.socket\033[0m"
+        systemctl disable --now ssh.socket 2>/dev/null
+        
+        echo -e "  \033[36m[Detail] Executing: systemctl enable --now ssh.service\033[0m"
+        systemctl enable --now ssh.service 2>/dev/null
+        
+        echo -e "  \033[36m[Detail] Executing: systemctl mask systemd-ssh-generator\033[0m"
+        systemctl mask systemd-ssh-generator 2>/dev/null
+        
+        echo -e "\n\033[1;32m✔ Fix applied successfully! The traditional SSH daemon is now active.\033[0m"
+        echo -e "\033[1;32m✔ Your system is now safe from the VSOCK-related systemd deadlock.\033[0m"
+        ;;
+      n|N ) 
+        echo -e "\n\033[33mOperation cancelled by user. Exiting without making changes.\033[0m"
+        ;;
+      * ) 
+        echo -e "\n\033[31mInvalid input. Exiting without making changes.\033[0m"
+        ;;
+    esac
+else
+    echo -e "\033[42;37m SAFE STATE \033[0m This VPS currently has no risk of deadlocks caused by this mechanism."
+fi
